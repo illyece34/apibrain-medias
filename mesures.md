@@ -202,3 +202,64 @@ it('mercredi', async () => {
 });
 
 ```
+
+## 2026-12-17 · post 4 bis : analyse d'impact de l'exemple de la démo en 1,1 ms
+
+- **Spécification** : l'exemple de la démo, Nimbus Commerce (`src/features/demo/fixtures/ecommerceApi.ts`), 8 endpoints en v1 et 10 en v2. La collection est celle que la démo génère depuis la v1.
+- **Mode** : analyse d'impact déterministe, sans IA. Ce qui est chronométré : `parseCollectionFile` (réimport de la collection), `diffCollectionVsSwagger` (comparaison à la v2), puis le croisement des assertions avec les réponses de la v2 (`computeAssertionImpactByKey`), avec le même câblage que `runDemoPipeline`.
+- **Où** : même environnement que plus haut (commit e3a509e3, Node.js 22.23.5, Vitest 4.1.11, jsdom, 2 vCPU), le 13/12/2026, interface en français.
+- **Résultats** : 2 changements cassants, 2 ajouts, 6 inchangés ; 5 assertions devenues fausses sur 4 endpoints, dont 4 sur des endpoints à la requête inchangée (GET /orders et GET /orders/{orderId} : total passe de number à string ; POST /products : sku retiré, 2 assertions ; POST /orders : 200 devient 201). Série de 40 passages : médiane 1,10 ms, passage le plus lent 3,89 ms.
+- **Pour refaire** : copier le test ci-dessous dans `src/mesures-jeudi.test.ts`, puis `npx vitest run src/mesures-jeudi.test.ts` (résultats dans `jeudi.json`, journal des modifications compris).
+
+### src/mesures-jeudi.test.ts
+
+```ts
+import { it } from 'vitest';
+import { writeFileSync } from 'node:fs';
+import { performance } from 'node:perf_hooks';
+import i18n from '@/i18n';
+import { runDemoPipeline } from '@/features/demo/services/demoPipeline';
+import { construireLeChangelog } from '@/features/maintenance/services/changelog';
+import { parseCollectionFile } from '@/features/maintenance/services/collectionParser';
+import { diffCollectionVsSwagger, makeEndpointKeyResolver, anciensEndpointsDuDiff } from '@/features/maintenance/services/collectionDiff';
+import { computeAssertionImpactByKey, summarizeAssertionImpact, remapInstancesForImpact } from '@/features/maintenance/services/assertionImpact';
+import { parseSwaggerFile, parseSwaggerContent } from '@/features/swagger/services/swaggerParser';
+import { getSuccessResponseSchema, getDeclaredSuccessCodes } from '@/features/generation/services/localGenerators';
+import { buildPostmanCollection } from '@/features/export/collectionExport';
+import { ecommerceSpecV2Raw, DEMO_SPEC_V2_FILE } from '@/features/demo/fixtures/ecommerceApi';
+const OUT = process.env.MESURE_SORTIE ?? './jeudi.json';
+const median = (a: number[]) => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
+it('jeudi', async () => {
+  await i18n.changeLanguage('fr');
+  const absent = i18n.t('maintenance.reconcile.absent') as string;
+  const demo = await runDemoPipeline(absent);
+  const collectionJson = JSON.stringify(buildPostmanCollection(demo.exportItems, 'Nimbus Commerce API'));
+  // Analyse d'impact seule : réimport de la collection, comparaison à la v2, assertions × réponses v2.
+  const runs: number[] = [];
+  let summary: any, impact: any, cs: any;
+  for (let i = 0; i < 40; i++) {
+    const t0 = performance.now();
+    const parsed = await parseCollectionFile('nimbus-collection.json', collectionJson);
+    cs = diffCollectionVsSwagger(parsed.items, parseSwaggerContent(ecommerceSpecV2Raw));
+    const specV2 = await parseSwaggerFile(ecommerceSpecV2Raw, DEMO_SPEC_V2_FILE);
+    const rs: Record<string, any> = {}, rc: Record<string, number[]> = {};
+    for (const e of specV2.endpoints) { const k = `${e.method.toUpperCase()} ${e.path}`; rs[k] = getSuccessResponseSchema(e); rc[k] = getDeclaredSuccessCodes(e); }
+    const resolve = makeEndpointKeyResolver(specV2.endpoints, parsed.items, anciensEndpointsDuDiff(cs));
+    const inst: Record<string, any[]> = {};
+    for (const it of parsed.items) { const k = resolve(it.method, it.path, it.operationId); (inst[k] ??= []).push(it); }
+    impact = computeAssertionImpactByKey(remapInstancesForImpact(inst, cs.endpointChanges), rs, rc, absent);
+    summary = summarizeAssertionImpact(impact);
+    runs.push(performance.now() - t0);
+  }
+  const changelog = construireLeChangelog(cs.endpointChanges, (c, o) => i18n.t(c, o) as string, true);
+  const unchanged = new Set((cs.unchangedEndpoints ?? []).map((u: any) => typeof u === 'string' ? u : `${u.method} ${u.path}`));
+  writeFileSync(OUT, JSON.stringify({
+    summary: cs.summary, impactSummary: summary,
+    impactDetail: impact,
+    unchangedEndpoints: cs.unchangedEndpoints,
+    medianeMs: median(runs), maxMs: Math.max(...runs), premierMs: runs[0],
+    changelog,
+  }, null, 1));
+});
+
+```
