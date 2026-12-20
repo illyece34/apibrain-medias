@@ -263,3 +263,190 @@ it('jeudi', async () => {
 });
 
 ```
+
+## 2026-12-22 · post 2 : 13 405 puis 99 703 assertions, avec le contrôle strict du contrat
+
+- **Spécification** : description OpenAPI de l'API REST de GitHub diffusée par Octokit, paquet npm `@octokit/openapi` 24.0.0 (publié le 05/10/2026), fichier `generated/api.github.com.json` (OpenAPI 3.0.3, 1 234 endpoints).
+- **Mode** : génération sans IA (aucune consigne), de `parseSwaggerFile` à `buildPostmanCollection`, une fois avec les réglages par défaut, une fois avec `{ strict: true }` (« Contrôle strict du contrat », lot 2). Les deux modes alternent à chaque passage.
+- **Où** : dépôt api-brain-officiel au commit 745876e, Node.js 22.23.5, Vitest 4.1.11 (jsdom), conteneur Linux à 2 vCPU, le 20/12/2026.
+- **Résultats** : par défaut, 5 858 `pm.test` et 13 405 `pm.expect` ; avec le contrôle strict, 10 537 `pm.test` et 99 703 `pm.expect`. Contrôle strict écrit sur 929 endpoints (305 sans schéma JSON de succès), plafond (30 tests, 400 assertions) atteint sur 71. Série de 10 passages : médiane 337 ms sans, 507 ms avec ; passage le plus lent 452 ms sans, 763 ms avec.
+- **Pour refaire** :
+
+```bash
+npm pack @octokit/openapi@24.0.0 && tar -xzf octokit-openapi-24.0.0.tgz package/generated/api.github.com.json
+# copier src/mesures-strict-mardi.test.ts (ci-dessous), puis :
+MESURE_SPEC=./package/generated/api.github.com.json MESURE_RUNS=10 MESURE_SORTIE=./mardi.json npx vitest run src/mesures-strict-mardi.test.ts
+```
+
+### src/mesures-strict-mardi.test.ts
+
+```ts
+// Mesures pour les posts APIBrain — copie de travail, jamais dans le dépôt du produit.
+// Génération sans IA, de la lecture du fichier à la collection Postman, avec et sans le
+// contrôle strict du contrat (lot 2, `{ strict: true }`), sur la même spécification.
+// Lancer : MESURE_SPEC=… MESURE_RUNS=10 MESURE_SORTIE=./mardi.json npx vitest run src/mesures-strict-mardi.test.ts
+import { it } from 'vitest';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { performance } from 'node:perf_hooks';
+import { parseSwaggerFile, extractServerUrl } from '@/features/swagger/services/swaggerParser';
+import { generateLocalCurlComponent, generateLocalTestComponent } from '@/features/generation/services/localGenerators';
+import { controleStrict } from '@/features/generation/services/controleStrict';
+import { buildPostmanCollection, type ExportItem } from '@/features/export/collectionExport';
+import type { Configuration } from '@/features/wizard/types';
+import type { VerificationsDeTests } from '@/features/generation/services/verifications';
+
+const SPEC = process.env.MESURE_SPEC!;
+const RUNS = Number(process.env.MESURE_RUNS ?? 10);
+const OUT = process.env.MESURE_SORTIE ?? './mardi.json';
+const median = (a: number[]) => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
+const conf = (baseUrl: string): Configuration => ({ environment: { baseUrl, variables: {} }, auth: { type: 'bearer' }, headers: [], bodyTemplate: '', preRequest: '', tests: '', overrides: {} });
+
+async function generer(raw: string, verifications: VerificationsDeTests | null) {
+  const t0 = performance.now();
+  const spec = await parseSwaggerFile(raw, 'spec.json');
+  const baseUrl = extractServerUrl(raw) ?? 'https://api.example.com';
+  const configuration = conf(baseUrl);
+  const items: ExportItem[] = [];
+  let pmTests = 0, pmExpect = 0;
+  const parEndpoint: Record<string, { tests: number; expects: number }> = {};
+  for (const endpoint of spec.endpoints) {
+    const c = generateLocalCurlComponent(endpoint, configuration);
+    const tests = generateLocalTestComponent(endpoint, verifications).testExec.join('\n');
+    const t = (tests.match(/pm\.test\(/g) ?? []).length;
+    const x = (tests.match(/pm\.expect\(/g) ?? []).length;
+    pmTests += t; pmExpect += x;
+    parEndpoint[`${endpoint.method.toUpperCase()} ${endpoint.path}`] = { tests: t, expects: x };
+    const m = c.requestModel;
+    items.push({
+      method: endpoint.method, path: endpoint.path, name: endpoint.summary || `${endpoint.method} ${endpoint.path}`,
+      baseUrl, curl: c.curl ?? '', tests,
+      body: m?.body != null ? JSON.stringify(m.body, null, 2) : undefined,
+      bodyMode: m?.bodyMode, queryParams: m?.queryParams, headers: m?.headers, pathParams: m?.pathParams,
+      auth: configuration.auth, operationId: endpoint.operationId,
+    });
+  }
+  const collection = buildPostmanCollection(items, 'spec');
+  const ms = performance.now() - t0;
+  return { ms, endpoints: spec.endpoints.length, pmTests, pmExpect, octets: JSON.stringify(collection).length, parEndpoint, spec };
+}
+
+it('mardi : avec et sans contrôle strict', async () => {
+  const raw = readFileSync(SPEC, 'utf8');
+  const sans: Awaited<ReturnType<typeof generer>>[] = [];
+  const avec: Awaited<ReturnType<typeof generer>>[] = [];
+  // Alterner les deux modes : aucun ne profite seul d'un moteur JavaScript déjà chaud.
+  for (let i = 0; i < RUNS; i++) { sans.push(await generer(raw, null)); avec.push(await generer(raw, { strict: true })); }
+  const s = sans[0], a = avec[0];
+  let avecStrict = 0, tronques = 0, sansSchema = 0;
+  for (const e of a.spec.endpoints) { const c = controleStrict(e, 'fr'); if (!c) sansSchema++; else { avecStrict++; if (c.tronque) tronques++; } }
+  const resume = (r: typeof sans) => ({ premierMs: r[0].ms, medianeMs: median(r.map((x) => x.ms)), maxMs: Math.max(...r.map((x) => x.ms)), runs: r.map((x) => Math.round(x.ms)) });
+  const exemples: Record<string, unknown> = {};
+  for (const k of (process.env.MESURE_EXEMPLES ?? '').split(',').filter(Boolean)) {
+    const e = a.spec.endpoints.find((x) => `${x.method.toUpperCase()} ${x.path}` === k);
+    if (e) exemples[k] = { sans: s.parEndpoint[k], avec: a.parEndpoint[k], script: generateLocalTestComponent(e, { strict: true }).testExec.join('\n') };
+  }
+  writeFileSync(OUT, JSON.stringify({
+    endpoints: s.endpoints,
+    sans: { pmTests: s.pmTests, pmExpect: s.pmExpect, octets: s.octets, ...resume(sans) },
+    avec: { pmTests: a.pmTests, pmExpect: a.pmExpect, octets: a.octets, ...resume(avec) },
+    controleStrict: { endpointsAvec: avecStrict, sansSchemaJson: sansSchema, plafondAtteint: tronques },
+    top: Object.entries(a.parEndpoint).sort((x, y) => y[1].expects - x[1].expects).slice(0, 5),
+    exemples,
+  }, null, 1));
+}, 900_000);
+```
+
+## 2026-12-23 · post 3 : un chemin renommé, avec et sans operationId
+
+- **Spécification** : un endpoint `GET /users/{id}` (OpenAPI 3.0.3) écrit pour la mesure, renommé `GET /customers/{id}` en v2 ; variante A sans `operationId`, variante B avec `operationId: getCustomer` dans les deux versions.
+- **Mode** : `computeDiff(v1, v2)`, la comparaison de la Maintenance quand le contrat de référence est fourni, sans IA, le 20/12/2026, même environnement que plus haut.
+- **Résultats** : A, 1 supprimé (rupture, « Remove associated tests and scripts ») et 1 ajouté ; journal : « Ajouts (1) » et « Hors périmètre (conservés) : GET /users/{id} — conservé (non maintenu) ». B, 1 renommage (impact moyen), 0 rupture ; journal : « Renommages (1) ».
+- **Pour refaire** : enregistrer les quatre fichiers `A1-sans-operationId-v1.json`, `A2-sans-operationId-v2.json`, `B1-avec-operationId-v1.json`, `B2-avec-operationId-v2.json` (B2 ci-dessous ; B1 est le même avec `/users/{id}` ; A1 et A2 sans la ligne `operationId`), copier le test ci-dessous dans `src/mesures-mercredi.test.ts`, puis `MESURE_SPECS_DIR=./specs/mer npx vitest run src/mesures-mercredi.test.ts`.
+
+### Variante B2
+
+```json
+{
+ "openapi": "3.0.3",
+ "info": {
+  "title": "Boutique",
+  "version": "1.0.0"
+ },
+ "servers": [
+  {
+   "url": "https://api.boutique.example/v1"
+  }
+ ],
+ "paths": {
+  "/customers/{id}": {
+   "get": {
+    "summary": "Lire un client",
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Le client",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "id",
+          "email"
+         ],
+         "properties": {
+          "id": {
+           "type": "string"
+          },
+          "email": {
+           "type": "string",
+           "format": "email"
+          }
+         }
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "Inconnu"
+     }
+    },
+    "operationId": "getCustomer"
+   }
+  }
+ }
+}```
+
+### src/mesures-mercredi.test.ts
+
+```ts
+// Mesure — copie de travail. Un chemin renommé, avec et sans operationId stable.
+import { it } from 'vitest';
+import { readFileSync, writeFileSync } from 'node:fs';
+import i18n from '@/i18n';
+import { parseSwaggerFile, parseSwaggerContent } from '@/features/swagger/services/swaggerParser';
+import { computeDiff } from '@/features/maintenance/services/diffEngine';
+import { construireLeChangelog } from '@/features/maintenance/services/changelog';
+const DIR = process.env.MESURE_SPECS_DIR!;
+it('mercredi', async () => {
+  await i18n.changeLanguage('fr');
+  const out: Record<string, unknown> = {};
+  for (const v of ['A', 'B']) {
+    const n = v === 'A' ? 'sans' : 'avec';
+    const r1 = readFileSync(`${DIR}/${v}1-${n}-operationId-v1.json`, 'utf8');
+    const r2 = readFileSync(`${DIR}/${v}2-${n}-operationId-v2.json`, 'utf8');
+    const cs: any = computeDiff(parseSwaggerContent(r1), parseSwaggerContent(r2));
+    out[v] = { summary: cs.summary, changes: cs.endpointChanges.map((e: any) => ({ k: e.endpointKey, type: e.changeType, impact: e.impact, reasons: e.reasons, actions: e.recommendedActions })),
+      changelog: construireLeChangelog(cs.endpointChanges, (c, o) => i18n.t(c, o) as string, true) };
+  }
+  writeFileSync(`${DIR}/resultats.json`, JSON.stringify(out, null, 1));
+});
+```
